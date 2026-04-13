@@ -49,6 +49,7 @@ import { InstanceState } from "@/effect/instance-state"
 import { makeRuntime } from "@/effect/run-service"
 import { TaskTool, type TaskPromptOps } from "@/tool/task"
 import { SessionRunState } from "./run-state"
+import { VectorMemory } from "@/memory/VectorMemory"
 
 // @ts-ignore
 globalThis.AI_SDK_LOG_WARNINGS = false
@@ -104,6 +105,7 @@ export namespace SessionPrompt {
       const revert = yield* SessionRevert.Service
       const sys = yield* SystemPrompt.Service
       const llm = yield* LLM.Service
+      const memory = yield* VectorMemory.Service
 
       const run = {
         promise: <A, E>(effect: Effect.Effect<A, E>) =>
@@ -222,25 +224,41 @@ export namespace SessionPrompt {
 
         if (!Flag.OPENCODE_EXPERIMENTAL_PLAN_MODE) {
           if (input.agent.name === "plan") {
-            userMessage.parts.push({
+            const part = {
               id: PartID.ascending(),
               messageID: userMessage.info.id,
               sessionID: userMessage.info.sessionID,
               type: "text",
               text: PROMPT_PLAN,
               synthetic: true,
-            })
+            } satisfies MessageV2.TextPart
+            userMessage.parts.push(part)
+            yield* memory
+              .onAgentAction({
+                type: "autoprompt",
+                content: part.text,
+                source: "prompt:plan",
+              })
+              .pipe(Effect.ignore)
           }
           const wasPlan = input.messages.some((msg) => msg.info.role === "assistant" && msg.info.agent === "plan")
           if (wasPlan && input.agent.name === "build") {
-            userMessage.parts.push({
+            const part = {
               id: PartID.ascending(),
               messageID: userMessage.info.id,
               sessionID: userMessage.info.sessionID,
               type: "text",
               text: BUILD_SWITCH,
               synthetic: true,
-            })
+            } satisfies MessageV2.TextPart
+            userMessage.parts.push(part)
+            yield* memory
+              .onAgentAction({
+                type: "autoprompt",
+                content: part.text,
+                source: "prompt:build-switch",
+              })
+              .pipe(Effect.ignore)
           }
           return input.messages
         }
@@ -249,6 +267,7 @@ export namespace SessionPrompt {
         if (input.agent.name !== "plan" && assistantMessage?.info.agent === "plan") {
           const plan = Session.plan(input.session)
           if (!(yield* fsys.existsSafe(plan))) return input.messages
+          yield* memory.indexFile(plan).pipe(Effect.ignore)
           const part = yield* sessions.updatePart({
             id: PartID.ascending(),
             messageID: userMessage.info.id,
@@ -266,6 +285,7 @@ export namespace SessionPrompt {
 
         const plan = Session.plan(input.session)
         const exists = yield* fsys.existsSafe(plan)
+        if (exists) yield* memory.indexFile(plan).pipe(Effect.ignore)
         if (!exists) yield* fsys.ensureDir(path.dirname(plan)).pipe(Effect.catch(Effect.die))
         const part = yield* sessions.updatePart({
           id: PartID.ascending(),
@@ -1228,6 +1248,25 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           Effect.map((x) => x.flat().map(assign)),
         )
 
+        const text = parts.filter((part) => part.type === "text" && !part.synthetic)
+        if (text.length === 1) {
+          text[0].text = yield* memory.augmentPrompt(text[0].text).pipe(Effect.orElseSucceed(() => text[0].text))
+        }
+        if (text.length > 1) {
+          const body = text.map((part) => part.text).join("\n\n")
+          const next = yield* memory.augmentPrompt(body).pipe(Effect.option)
+          if (Option.isSome(next) && next.value !== body) {
+            parts.unshift({
+              id: PartID.ascending(),
+              messageID: info.id,
+              sessionID: input.sessionID,
+              type: "text",
+              synthetic: true,
+              text: next.value.split("[USER PROMPT]")[0].trim(),
+            })
+          }
+        }
+
         yield* plugin.trigger(
           "chat.message",
           {
@@ -1524,7 +1563,11 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           }
 
           yield* compaction.prune({ sessionID }).pipe(Effect.ignore, Effect.forkIn(scope))
-          return yield* lastAssistant(sessionID)
+          const done = yield* lastAssistant(sessionID)
+          if (done.info.role === "assistant") {
+            yield* memory.capture(done).pipe(Effect.ignore, Effect.forkIn(scope))
+          }
+          return done
         },
       )
 
@@ -1589,6 +1632,13 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           template = template.replace(bashRegex, () => results[index++])
         }
         template = template.trim()
+        yield* memory
+          .onAgentAction({
+            type: "autoprompt",
+            content: template,
+            source: `command:${input.command}`,
+          })
+          .pipe(Effect.ignore)
 
         const taskModel = yield* Effect.gen(function* () {
           if (cmd.model) return Provider.parseModel(cmd.model)
@@ -1688,6 +1738,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
       Layer.provide(Truncate.defaultLayer),
       Layer.provide(Provider.defaultLayer),
       Layer.provide(Instruction.defaultLayer),
+      Layer.provide(VectorMemory.defaultLayer),
       Layer.provide(AppFileSystem.defaultLayer),
       Layer.provide(Plugin.defaultLayer),
       Layer.provide(Session.defaultLayer),

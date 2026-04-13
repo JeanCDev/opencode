@@ -1057,6 +1057,21 @@ export namespace Config {
           },
         ),
       instructions: z.array(z.string()).optional().describe("Additional instruction files or patterns to include"),
+      vectorMemory: z
+        .object({
+          enableVectorMemory: z
+            .boolean()
+            .optional()
+            .describe("Enable local semantic memory with vector search before prompt execution"),
+          autoIndex: z.boolean().optional().describe("Automatically rescan project files and agent output"),
+          maxContextItems: z
+            .number()
+            .int()
+            .positive()
+            .optional()
+            .describe("Maximum number of retrieved memory items injected into the prompt"),
+        })
+        .optional(),
       layout: Layout.optional().describe("@deprecated Always uses stretch layout."),
       permission: Permission.optional(),
       tools: z.record(z.string(), z.boolean()).optional(),
@@ -1096,6 +1111,9 @@ export namespace Config {
             .positive()
             .optional()
             .describe("Timeout in milliseconds for model context protocol (MCP) requests"),
+          compressionEnabled: z.boolean().optional().describe("Enable vector compression for memory"),
+          compressionBits: z.number().int().min(2).max(8).optional().describe("Quantization bits (2-8)"),
+          compressionDim: z.number().int().min(64).max(256).optional().describe("Compression dimension"),
         })
         .optional(),
     })
